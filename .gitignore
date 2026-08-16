@@ -1,0 +1,7 @@
+﻿venv/
+.env
+jobmatch.db
+__pycache__/
+*.pyc
+
+.vs/
