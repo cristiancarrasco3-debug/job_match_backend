@@ -7,6 +7,7 @@ import urllib.request
 import urllib.parse
 from datetime import datetime, timedelta
 from typing import List, Optional, Dict
+from contextlib import asynccontextmanager
 
 import bcrypt
 import jwt
@@ -20,10 +21,7 @@ from sqlalchemy import create_engine, Column, String, Integer, Text, JSON, Float
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker, Session
 
-# Importación de esquemas Pydantic externos para perfil
-from schemas.user import UserProfileResponse, UserProfileUpdate
-
-# --- CARGA DE VARIABLES DE ENTORNO (.ENV) ---
+# --- CARGA DE VARIABLES DE ENTORNO (.ENV Y RENDER) ---
 load_dotenv()
 
 SECRET_KEY = os.getenv("SECRET_KEY", "fallback_secret_key_change_in_production")
@@ -31,15 +29,44 @@ ALGORITHM = os.getenv("ALGORITHM", "HS256")
 ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "10080"))
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./jobmatch.db")
 
+BASE_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
+
 security = HTTPBearer()
 
-# --- CONFIGURACIÓN DE BASE DE DATOS (SQLite / PostgreSQL) ---
-engine = create_engine(
-    DATABASE_URL, 
-    connect_args={"check_same_thread": False} if "sqlite" in DATABASE_URL else {}
-)
+# --- CONFIGURACIÓN DE BASE DE DATOS ---
+if DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+
+# connect_args solo aplica si es SQLite
+engine_kwargs = {}
+if "sqlite" in DATABASE_URL:
+    engine_kwargs["connect_args"] = {"check_same_thread": False}
+
+engine = create_engine(DATABASE_URL, **engine_kwargs)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
+
+
+# --- ESQUEMAS DE PERFIL ---
+class UserProfileResponse(BaseModel):
+    fullName: str
+    title: str
+    location: str
+    bio: str
+    skills: List[str]
+    role: str
+
+    class Config:
+        from_attributes = True
+
+
+class UserProfileUpdate(BaseModel):
+    fullName: Optional[str] = None
+    title: Optional[str] = None
+    location: Optional[str] = None
+    bio: Optional[str] = None
+    skills: Optional[List[str]] = None
+    role: Optional[str] = None
 
 
 # --- MODELOS DE BASE DE DATOS (ORM) ---
@@ -76,7 +103,7 @@ class DBJob(Base):
 class DBCandidate(Base):
     __tablename__ = "candidates"
 
-    id = Column(String, primary_key=True, index=True)
+    id = Column(String, primary_primary=True, index=True)
     full_name = Column(String)
     title = Column(String)
     location = Column(String)
@@ -119,8 +146,43 @@ class DBMessage(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
-# Crear tablas en la base de datos
-Base.metadata.create_all(bind=engine)
+# --- CICLO DE VIDA Y STARTUP SEGURO ---
+UPLOAD_DIR = "uploads"
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Creación segura al iniciar la aplicación
+    os.makedirs(UPLOAD_DIR, exist_ok=True)
+    try:
+        Base.metadata.create_all(bind=engine)
+    except Exception as e:
+        print(f"Error al inicializar las tablas de la BD: {e}")
+    yield
+
+# --- APP FASTAPI ---
+app = FastAPI(
+    title="JobMatch Production API",
+    description="Backend completo con autenticación JWT, archivos multimedia, WebSockets y match mutuo real.",
+    version="3.0.0",
+    lifespan=lifespan
+)
+
+# Servir archivos estáticos
+os.makedirs(UPLOAD_DIR, exist_ok=True)
+app.mount("/static", StaticFiles(directory=UPLOAD_DIR), name="static")
+
+# Middleware CORS
+origins = ["*"]
+if os.getenv("FRONTEND_URL"):
+    origins.append(os.getenv("FRONTEND_URL"))
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 # --- DEPENDENCIA DE SESIÓN DB ---
@@ -132,29 +194,13 @@ def get_db():
         db.close()
 
 
-# --- APP FASTAPI ---
-app = FastAPI(
-    title="JobMatch Production API",
-    description="Backend completo con autenticación JWT, archivos multimedia, WebSockets y match mutuo real.",
-    version="3.0.0"
-)
-
-# Configuración del Middleware CORS
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-# Configuración del directorio de subida de archivos estáticos (Fotos y CVs)
-UPLOAD_DIR = "uploads"
-os.makedirs(UPLOAD_DIR, exist_ok=True)
-app.mount("/static", StaticFiles(directory=UPLOAD_DIR), name="static")
+# --- HEALTH CHECK ENDPOINT (CRUCIAL PARA RENDER) ---
+@app.get("/")
+def health_check():
+    return {"status": "ok", "message": "JobMatch Backend en ejecución."}
 
 
-# --- GESTOR DE WEBSOCKETS (CHAT EN TIEMPO REAL) ---
+# --- GESTOR DE WEBSOCKETS ---
 class ConnectionManager:
     def __init__(self):
         self.active_connections: Dict[str, List[WebSocket]] = {}
@@ -214,7 +260,7 @@ async def websocket_endpoint(websocket: WebSocket, match_id: str, db: Session = 
         manager.disconnect(match_id, websocket)
 
 
-# --- FUNCIONES AUXILIARES DE GEOREFERENCIACIÓN ---
+# --- AUXILIARES GEO ---
 def geocode_address(address: str):
     if not address or len(address.strip()) < 3:
         return None, None
@@ -332,7 +378,7 @@ class CandidateCard(BaseModel):
 
 class SwipePayload(BaseModel):
     target_id: str
-    action: str  # "like" o "dislike"
+    action: str
 
 
 class ChatMessage(BaseModel):
@@ -361,13 +407,12 @@ def parse_min_salary(salary_str: str) -> int:
     return int(numbers[0]) if numbers else 0
 
 
-# --- ENDPOINT DE SUBIDA DE ARCHIVOS (IMÁGENES Y CVs) ---
+# --- UPLOAD ---
 @app.post("/upload")
 async def upload_file(
     file: UploadFile = File(...),
     current_user: DBUser = Depends(get_current_user)
 ):
-    """Sube fotos de perfil, logotipos de empresas o PDFs de currículums."""
     file_extension = file.filename.split(".")[-1]
     filename = f"{current_user.id}_{int(datetime.utcnow().timestamp())}.{file_extension}"
     file_path = os.path.join(UPLOAD_DIR, filename)
@@ -375,10 +420,13 @@ async def upload_file(
     with open(file_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
 
-    return {"url": f"/static/{filename}"}
+    relative_url = f"/static/{filename}"
+    full_url = f"{BASE_URL}{relative_url}" if BASE_URL else relative_url
+
+    return {"url": full_url}
 
 
-# --- ENDPOINTS DE AUTENTICACIÓN ---
+# --- AUTENTICACIÓN ---
 @app.post("/auth/register", response_model=TokenResponse)
 def register_user(user_data: UserRegister, db: Session = Depends(get_db)):
     db_user = db.query(DBUser).filter(DBUser.email == user_data.email).first()
@@ -436,7 +484,7 @@ def login_user(credentials: UserLogin, db: Session = Depends(get_db)):
     )
 
 
-# --- ENDPOINTS DE PERFIL Y CUENTA ---
+# --- PERFIL Y CUENTA ---
 @app.get("/users/me", response_model=UserProfileResponse)
 def get_my_profile(current_user: DBUser = Depends(get_current_user)):
     return UserProfileResponse(
@@ -492,7 +540,7 @@ def delete_my_account(
     return None
 
 
-# --- CREACIÓN DE EMPLEOS Y CANDIDATOS ---
+# --- CREACIÓN DE REGISTROS ---
 @app.post("/jobs", response_model=JobCard)
 def create_job(job_data: JobCard, db: Session = Depends(get_db)):
     lat, lng = job_data.latitude, job_data.longitude
@@ -545,7 +593,7 @@ def create_candidate(candidate_data: CandidateCard, db: Session = Depends(get_db
     return new_candidate
 
 
-# --- FEED DE TARJETAS Y LÓGICA DE SWIPE ---
+# --- FEEDS Y SWIPES ---
 @app.get("/feed/jobs", response_model=List[JobCard])
 def get_jobs_feed(
     modality: Optional[str] = None,
