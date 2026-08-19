@@ -103,7 +103,7 @@ class DBJob(Base):
 class DBCandidate(Base):
     __tablename__ = "candidates"
 
-    id = Column(String, primary_primary=True, index=True)
+    id = Column(String, primary_key=True, index=True)
     full_name = Column(String)
     title = Column(String)
     location = Column(String)
